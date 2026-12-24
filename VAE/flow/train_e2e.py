@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import asdict, dataclass
 import json
 import math
 import os
+import random
 from pathlib import Path
 import signal
 import time
@@ -56,6 +58,16 @@ class TrainE2EConfig:
     gpu_cache: bool = True
     seed: int = 0
     device: str = "cuda"
+    f9_init: str = ""  # f8 EMA for a new f9 run, retained in checkpoints for provenance
+    f9_scratch: bool = False
+    backbone_scale: float = 0.1
+    local_dropout: float = 0.1
+    no_local_null: bool = False
+    local_only: bool = False
+
+    @property
+    def is_f9(self) -> bool:
+        return self.f9_scratch or bool(self.f9_init)
 
 
 class FastEMA:
@@ -104,7 +116,8 @@ class FastEMA:
 class SplitTensorStore:
     """Contiguous image/label/writer-range tables for one split."""
 
-    def __init__(self, store: GlyphStore, split: str, device: torch.device, on_gpu: bool):
+    def __init__(self, store: GlyphStore, split: str, device: torch.device, on_gpu: bool,
+                 pin_images: bool = True):
         writers = [w for w in store.writers if w["split"] == split]
         total = sum(len(w["labels"]) for w in writers)
         size = store.image_size
@@ -127,7 +140,7 @@ class SplitTensorStore:
             self.images = img_t.to(device)
             self.labels = lab_t.to(device)
         else:
-            if device.type == "cuda":
+            if device.type == "cuda" and pin_images:
                 img_t = img_t.pin_memory()
             self.images = img_t
             self.labels = lab_t.to(device) if device.type == "cuda" else lab_t
@@ -161,17 +174,21 @@ def encode_vae_images(vae: GlyphVAE, images: torch.Tensor, use_amp: bool) -> tor
 
 @torch.no_grad()
 def preencode_train_latents(
-    vae: GlyphVAE, train_data: SplitTensorStore, device: torch.device, use_amp: bool, fill: bool = True,
+    vae: GlyphVAE, train_data: SplitTensorStore, device: torch.device, use_amp: bool,
 ) -> torch.Tensor:
     total = len(train_data.images_np)
     cached = torch.empty((total, 4, 8, 8), dtype=torch.float16, device=device)
-    if not fill:
-        return cached
+    print(f"Precomputing p0 posterior means for {total} training images", flush=True)
     for start in range(0, total, 2048):
         end = min(start + 2048, total)
         batch_u8 = train_data.images[start:end].to(device, non_blocking=True)
         x = batch_u8[:, None].float().mul_(1.0 / 127.5).sub_(1.0)
         cached[start:end] = encode_vae_images(vae, x, use_amp).to(torch.float16)
+        if end % (2048 * 256) == 0 or end == total:
+            print(f"Cached {end}/{total} latents", flush=True)
+    if not torch.isfinite(cached.amin()) or not torch.isfinite(cached.amax()):
+        raise FloatingPointError("Non-finite p0 latent cache")
+    print(f"Ready: {cached.nbytes / 2**30:.3f} GiB latent cache on {device}", flush=True)
     return cached
 
 
@@ -220,8 +237,10 @@ def sample_grid_batch(
     writer_pool: torch.Tensor | None = None,
     char_pool: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sample [w_count, c_count] uint8 images, char labels, and global row indices."""
+    ordered_draw: bool = False,
+    include_images: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Sample a writer grid. Sort random scores when only a prefix will be targets."""
     if writer_pool is None:
         if w_count <= train_data.num_writers:
             writers = torch.randperm(train_data.num_writers, device=device, generator=generator)[:w_count]
@@ -235,14 +254,16 @@ def sample_grid_batch(
         w_len = train_data.lengths[writers]
         scores = torch.rand((w_count, train_data.max_len), device=device, generator=generator)
         scores.masked_fill_(train_data.col_index >= w_len[:, None], -1.0)
-        local_idx = scores.topk(c_count, dim=1, sorted=False).indices
+        local_idx = scores.topk(c_count, dim=1, sorted=ordered_draw).indices
     else:
         scores = torch.rand((w_count, char_pool.shape[1]), device=device, generator=generator)
-        pick = scores.topk(c_count, dim=1, sorted=False).indices
+        pick = scores.topk(c_count, dim=1, sorted=ordered_draw).indices
         local_idx = char_pool[perm_w].gather(1, pick)
 
     global_idx = train_data.starts[writers][:, None] + local_idx
-    if train_data.images.device != device:
+    if not include_images:
+        imgs_u8 = None
+    elif train_data.images.device != device:
         imgs_u8 = train_data.images[global_idx.cpu()].to(device, non_blocking=True)
     else:
         imgs_u8 = train_data.images[global_idx]
@@ -309,7 +330,7 @@ def prepare_refswap_suite(
             pool = np.arange(s, s + l)
             labs = split_data.labels_np[pool]
             match = pool[labs == c]
-            real_img = split_data.images_np[match[0]] if len(match) else np.full((64, 64), 255, np.uint8)
+            real_img = split_data.images_np[match[0]].copy() if len(match) else np.full((64, 64), 255, np.uint8)
             others = pool[labs != c]
             take = rng.choice(others, size=n_refs, replace=False)
             per_writer.append({
@@ -396,29 +417,9 @@ def _eval_refswap(
             # Tile identical per-character noise across all writers for pure style comparison.
             noise_one = torch.randn((1, 4, 8, 8), device=device, generator=gen_noise)
             x = noise_one.expand(n_w, 4, 8, 8).clone()
-            ref_tokens = model.encode_refs(ref_hw, ref_std)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
-                if scale == 1.0:
-                    for idx in range(steps):
-                        t0, t1 = idx / steps, (idx + 1) / steps
-                        cur = torch.full((n_w,), t0, device=device)
-                        v = model.forward_from_ref_tokens(ref_tokens, tgt_std, x, cur)
-                        x = x + (t1 - t0) * v
-                else:
-                    ref_both = torch.cat([ref_tokens, ref_tokens], dim=0)
-                    std_both = torch.cat([tgt_std, tgt_std], dim=0)
-                    drop_mask = torch.cat([
-                        torch.zeros(n_w, dtype=torch.bool, device=device),
-                        torch.ones(n_w, dtype=torch.bool, device=device),
-                    ], dim=0)
-                    for idx in range(steps):
-                        t0, t1 = idx / steps, (idx + 1) / steps
-                        cur = torch.full((2 * n_w,), t0, device=device)
-                        v_both = model.forward_from_ref_tokens(
-                            ref_both, std_both, torch.cat([x, x], dim=0), cur, drop_mask=drop_mask
-                        )
-                        vc, vu = v_both.chunk(2, dim=0)
-                        x = x + (t1 - t0) * (vu + scale * (vc - vu))
+                x = sample_cfg(model, ref_hw, ref_std, tgt_std, steps=steps,
+                               cfg_scale=scale, initial_noise=x)
             codes = (x.float() * std_b + mean_b)
             imgs = vae.decode(codes).float().clamp(-1.0, 1.0)
             decoded_by_scale[scale] = imgs
@@ -558,6 +559,51 @@ def save(path: Path, model: E2EDiTFlow, config: TrainE2EConfig, flow_config: E2E
             os.unlink(temporary)
 
 
+def f9_count(step: int, seed: int) -> int:
+    """One physical sequence length per batch. Step is zero-based, including on resume."""
+    block, offset = divmod(step, 10)
+    schedule = [8] * 6 + [16] * 3 + [32]
+    random.Random(seed + block).shuffle(schedule)
+    return schedule[offset]
+
+
+def f9_indices(writers, targets, n, device):
+    # Each writer has targets+1 distinct pairs. Exclude each target before drawing.
+    i = torch.arange(targets, device=device)
+    scores = torch.rand(writers, targets, targets + 1, device=device)
+    scores[:, i, i] = -1
+    idx = scores.topk(n, dim=-1, sorted=False).indices
+    rows = torch.arange(writers, device=device)[:, None, None]
+    return rows, idx
+
+
+def f9_batch(model, hw, std, n, config):
+    writers, chars = hw.shape[:2]
+    rows, idx = f9_indices(writers, chars - 1, n, hw.device)
+    tokens, keys, values = (None if x is None else x[rows, idx].flatten(0, 1)
+                            for x in model.encode_memory(hw, std))
+    target = hw[:, :-1].flatten(0, 1)
+    standard = std[:, :-1].flatten(0, 1)
+    drop = torch.rand(len(target), device=hw.device) < config.cfg_drop_prob
+    local_drop = drop
+    if config.local_dropout:
+        local_drop = drop | (torch.rand(len(target), device=hw.device) < config.local_dropout)
+    content, local = model.paired.read(standard, keys, values, None)
+    return target, standard, tokens, drop, model.paired.residuals(content, local, local_drop)
+
+
+def make_optimizer(model, config, device):
+    params = list(model.parameters())
+    if model.paired is not None:
+        old, new = [], []
+        for name, param in model.named_parameters():
+            (new if name.startswith("paired.") else old).append(param)
+        params = [dict(params=old, lr_scale=config.backbone_scale, lr=config.lr * config.backbone_scale),
+                  dict(params=new, lr_scale=1.0)]
+    return torch.optim.AdamW(params, lr=config.lr, weight_decay=config.weight_decay,
+                             fused=(device.type == "cuda"))
+
+
 def _train_step(
     model: E2EDiTFlow,
     vae: GlyphVAE,
@@ -576,14 +622,17 @@ def _train_step(
     writer_pool: torch.Tensor | None = None,
     char_pool: torch.Tensor | None = None,
     events: dict[str, torch.cuda.Event] | None = None,
+    step_index: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if events is not None:
         events["t0"].record()
+    latent_only = cached_latents is not None and aug_config.p_aug <= 0.0
     imgs_u8, labels, global_idx = sample_grid_batch(
-        train_data, config.writers_per_batch, config.chars_per_writer, device,
-        writer_pool=writer_pool, char_pool=char_pool,
+        train_data, config.writers_per_batch, config.chars_per_writer + int(config.is_f9), device,
+        writer_pool=writer_pool, char_pool=char_pool, ordered_draw=config.is_f9,
+        include_images=not latent_only,
     )
-    writers, chars = imgs_u8.shape[0], imgs_u8.shape[1]
+    writers, chars = global_idx.shape
     batch = writers * chars
 
     if cached_latents is not None and 0.0 < aug_config.p_aug < 1.0 and writers > 1:
@@ -595,7 +644,7 @@ def _train_step(
         hw_aug_raw = encode_vae_images(vae, imgs_aug.reshape(w_aug * chars, 1, 64, 64), use_amp)
         hw_clean_raw = cached_latents[global_idx[w_aug:]].reshape((writers - w_aug) * chars, 4, 8, 8).float()
         hw_raw = torch.cat([hw_aug_raw, hw_clean_raw], dim=0)
-    elif cached_latents is not None and aug_config.p_aug <= 0.0:
+    elif latent_only:
         if events is not None:
             events["t1"].record()
         hw_raw = cached_latents[global_idx].reshape(batch, 4, 8, 8).float()
@@ -612,20 +661,25 @@ def _train_step(
         events["t2"].record()
 
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
-        ref_all = model.encode_refs(hw_norm, std_norm)
-        w_grid, ref_idx, ref_mask = build_ref_gather_indices(
-            writers, chars, config.ref_min, config.ref_max, device, diag_eye
-        )
-        ref_tokens = ref_all[w_grid, ref_idx].reshape(batch, config.ref_max, model.config.d_model)
-        drop_mask = torch.rand((batch,), device=device) < config.cfg_drop_prob
-
-        target = hw_norm.reshape(batch, 4, 8, 8)
-        std_target = std_norm.reshape(batch, 4, 8, 8)
+        ref_mask = residuals = None
+        if model.paired is not None:
+            n = f9_count(step_index, config.seed)
+            target, std_target, ref_tokens, drop_mask, residuals = f9_batch(model, hw_norm, std_norm, n, config)
+            batch = len(target)
+        else:
+            ref_all = model.encode_refs(hw_norm, std_norm)
+            w_grid, ref_idx, ref_mask = build_ref_gather_indices(
+                writers, chars, config.ref_min, config.ref_max, device, diag_eye
+            )
+            ref_tokens = ref_all[w_grid, ref_idx].reshape(batch, config.ref_max, model.config.d_model)
+            drop_mask = torch.rand((batch,), device=device) < config.cfg_drop_prob
+            target = hw_norm.reshape(batch, 4, 8, 8)
+            std_target = std_norm.reshape(batch, 4, 8, 8)
         noise = torch.randn_like(target)
         t = torch.rand((batch,), device=device)
         x_t = (1.0 - t)[:, None, None, None] * noise + t[:, None, None, None] * target
         v_pred = model.forward_from_ref_tokens(
-            ref_tokens, std_target, x_t, t, ref_mask=ref_mask, drop_mask=drop_mask
+            ref_tokens, std_target, x_t, t, ref_mask=ref_mask, drop_mask=drop_mask, residuals=residuals,
         )
         loss = F.mse_loss(v_pred, target - noise)
 
@@ -647,8 +701,7 @@ def run_benchmark(
     stats: LatentStats, config: TrainE2EConfig, device: torch.device, use_amp: bool, bench_steps: int,
     cached_latents: torch.Tensor | None = None,
 ):
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay,
-                                  fused=(device.type == "cuda"))
+    optimizer = make_optimizer(model, config, device)
     ema = FastEMA(model, config.ema_decay)
     aug_config = PseudoWriterAugConfig(p_aug=config.p_aug)
     mean_b = stats.mean.to(device).view(1, 4, 1, 1)
@@ -670,6 +723,7 @@ def run_benchmark(
             model, vae, train_data, standards_norm, mean_b, std_b, aug_config, config,
             optimizer, ema, diag_eye, device, use_amp, cached_latents=cached_latents,
             events=events if (idx >= warmup and device.type == "cuda") else None,
+            step_index=idx,
         )
         if idx >= warmup and device.type == "cuda":
             events["t4"].synchronize()
@@ -698,6 +752,8 @@ def run_benchmark(
         "last_grad": round(float(grad), 5),
     }
     print("BENCHMARK " + json.dumps(report), flush=True)
+    if not math.isfinite(report["last_loss"]) or not math.isfinite(report["last_grad"]):
+        raise FloatingPointError("Non-finite benchmark result")
 
 
 def run_overfit(
@@ -706,7 +762,7 @@ def run_overfit(
     use_amp: bool, overfit_steps: int,
 ):
     n_writers = min(16, train_data.num_writers)
-    n_chars = config.chars_per_writer
+    n_chars = config.chars_per_writer + int(config.is_f9)
     rng = np.random.default_rng(config.seed)
     char_ids = [store.characters.index(ch) for ch in REFSWAP_CHARS]
     chosen_writers, chosen_locals = [], []
@@ -728,8 +784,8 @@ def run_overfit(
     overfit_cfg.steps = overfit_steps
     overfit_cfg.writers_per_batch = n_writers
     overfit_cfg.p_aug = 0.0
-    optimizer = torch.optim.AdamW(model.parameters(), lr=overfit_cfg.lr, weight_decay=0.0,
-                                  fused=(device.type == "cuda"))
+    overfit_cfg.weight_decay = 0.0
+    optimizer = make_optimizer(model, overfit_cfg, device)
     ema = FastEMA(model, overfit_cfg.ema_decay)
     aug_config = PseudoWriterAugConfig(p_aug=0.0)
     mean_b = stats.mean.to(device).view(1, 4, 1, 1)
@@ -759,10 +815,10 @@ def run_overfit(
     for step in range(1, overfit_steps + 1):
         lr = learning_rate(step - 1, overfit_cfg)
         for group in optimizer.param_groups:
-            group["lr"] = lr
+            group["lr"] = lr * group.get("lr_scale", 1.0)
         loss, grad = _train_step(
             model, vae, train_data, standards_norm, mean_b, std_b, aug_config, overfit_cfg,
-            optimizer, ema, diag_eye, device, use_amp, writer_pool=writer_pool, char_pool=char_pool,
+            optimizer, ema, diag_eye, device, use_amp, writer_pool=writer_pool, char_pool=char_pool, step_index=step-1,
         )
         if step == 1:
             first_loss = float(loss.item())
@@ -788,6 +844,17 @@ def run_overfit(
     }), flush=True)
 
 
+def init_f9(model, base):
+    """Accept only the exact f8 backbone. All new output projections start at zero."""
+    if model.paired is None or base["flow_config"].get("paired_local", False):
+        raise ValueError("expected an f8 EMA and an f9 destination")
+    missing, unexpected = model.load_state_dict(base["ema"], strict=False)
+    if unexpected or set(missing) != {"paired." + k for k in model.paired.state_dict()}:
+        raise ValueError(f"unexpected f8 state: {unexpected}, missing: {missing}")
+    if E2EDiTConfig(**{**base["flow_config"], "paired_local": True}) != model.config:
+        raise ValueError("f8 flow configuration mismatch")
+
+
 def run(args):
     device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else args.device)
     if device.type == "cuda":
@@ -796,10 +863,21 @@ def run(args):
         torch.backends.cudnn.benchmark = True
 
     config = TrainE2EConfig(**{k: getattr(args, k) for k in TrainE2EConfig.__dataclass_fields__})
+    warm = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
+    if warm is not None and warm["flow_config"].get("paired_local", False):
+        config = TrainE2EConfig(**warm["train_config"])
+        config.device = args.device
+    if config.f9_scratch and config.f9_init:
+        raise ValueError("scratch and f8 initialization are mutually exclusive")
+    if config.is_f9 and config.chars_per_writer < 32:
+        raise ValueError("f9 needs at least 32 target slots plus a separate reference slot")
+    if config.local_only and config.local_dropout:
+        raise ValueError("local-only references should be dropped only by CFG")
     flow_config = E2EDiTConfig(
         depth=config.depth, d_model=config.d_model, heads=config.heads, ffn=config.ffn,
         time_dim=config.time_dim, ref_hidden=config.ref_hidden, ref_blocks=config.ref_blocks,
-        cfg_drop_prob=config.cfg_drop_prob,
+        cfg_drop_prob=config.cfg_drop_prob, paired_local=config.is_f9,
+        no_local_null=config.no_local_null, local_only=config.local_only,
     )
     torch.manual_seed(config.seed)
     np.random.seed(config.seed)
@@ -822,31 +900,47 @@ def run(args):
         param.requires_grad_(False)
 
     store = GlyphStore(args.data)
-    train_data = SplitTensorStore(store, "train", device, on_gpu=config.gpu_cache)
+    # With no augmentation, keep only latents and indexing tables on the GPU.
+    use_cache = config.gpu_cache and device.type == "cuda" and config.p_aug < 1.0 and args.overfit_steps == 0
+    latent_only = use_cache and config.p_aug == 0.0
+    train_data = SplitTensorStore(store, "train", device, on_gpu=config.gpu_cache and not latent_only,
+                                  pin_images=not latent_only)
 
     cached_latents = None
-    if config.gpu_cache and device.type == "cuda" and config.p_aug < 1.0 and args.overfit_steps == 0:
-        cached_latents = preencode_train_latents(
-            vae, train_data, device, use_amp, fill=(args.bench_steps == 0)
-        )
+    if use_cache:
+        cached_latents = preencode_train_latents(vae, train_data, device, use_amp)
 
-    warm = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
-    if warm is not None and "latent_stats" in warm:
+    base = None
+    if config.f9_init and warm is None:
+        base = torch.load(config.f9_init, map_location="cpu", weights_only=False)
+    source = warm if warm is not None else base
+    if source is not None and "latent_stats" in source:
         stats = LatentStats(
-            mean=torch.tensor(warm["latent_stats"]["mean"], dtype=torch.float32),
-            std=torch.tensor(warm["latent_stats"]["std"], dtype=torch.float32),
+            mean=torch.tensor(source["latent_stats"]["mean"], dtype=torch.float32),
+            std=torch.tensor(source["latent_stats"]["std"], dtype=torch.float32),
         )
     else:
         stats = compute_latent_stats(
             vae, train_data, device, use_amp,
-            cached_latents=(cached_latents if args.bench_steps == 0 else None),
+            cached_latents=cached_latents,
         )
     standards_norm = encode_standards(vae, store, stats, device, use_amp)
 
     model = E2EDiTFlow(flow_config).to(device)
+    if base is not None:
+        init_f9(model, base)
+        print(f"f9 initialized from EMA step {base['step']}, N=8/16/32 mix=6/3/1", flush=True)
+        del source, base
+    elif config.f9_scratch and warm is None:
+        print("f9 initialized from scratch, frozen p0, N=8/16/32 mix=6/3/1", flush=True)
     param_count = sum(p.numel() for p in model.parameters())
     print(f"E2EDiTFlow params={param_count:,} gpu_cache={config.gpu_cache} amp={use_amp}", flush=True)
 
+    if getattr(args, "benchmark_first", 0) > 0:
+        # Reuse the full cache, but keep the initial weights and random streams pristine.
+        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            run_benchmark(copy.deepcopy(model), vae, train_data, standards_norm, stats, config, device,
+                          use_amp, args.benchmark_first, cached_latents=cached_latents)
     if args.bench_steps > 0:
         run_benchmark(model, vae, train_data, standards_norm, stats, config, device, use_amp,
                       args.bench_steps, cached_latents=cached_latents)
@@ -858,13 +952,14 @@ def run(args):
         return
 
     val_data = SplitTensorStore(store, "val", device, on_gpu=False)
-    val_items = prepare_val_items(val_data, count=128, n_refs=4, seed=config.seed)
+    val_items = prepare_val_items(val_data, count=128, n_refs=8 if config.is_f9 else 4, seed=config.seed)
     val_suite = prepare_refswap_suite(val_data, store.characters, REFSWAP_VAL_WRITERS, n_refs=8, seed=config.seed)
     train_writers = pick_diverse_train_writers(train_data, store.characters, count=5)
     train_suite = prepare_refswap_suite(train_data, store.characters, train_writers, n_refs=8, seed=config.seed)
+    if latent_only:
+        train_data.images = train_data.images_np = None
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay,
-                                  fused=(device.type == "cuda"))
+    optimizer = make_optimizer(model, config, device)
     ema = FastEMA(model, config.ema_decay)
     start_step, best = 0, math.inf
     if warm is not None:
@@ -911,10 +1006,10 @@ def run(args):
             step += 1
             lr = learning_rate(step - 1, config)
             for group in optimizer.param_groups:
-                group["lr"] = lr
+                group["lr"] = lr * group.get("lr_scale", 1.0)
             loss, grad = _train_step(
                 model, vae, train_data, standards_norm, mean_b, std_b, aug_config, config,
-                optimizer, ema, diag_eye, device, use_amp, cached_latents=cached_latents,
+                optimizer, ema, diag_eye, device, use_amp, cached_latents=cached_latents, step_index=step-1,
             )
             is_log = step % config.log_every == 0 or step == config.steps
             is_val = step % config.validate_every == 0 or step == config.steps
@@ -934,6 +1029,8 @@ def run(args):
                     "steps_per_sec": (step - last_log_step) / dt,
                     "elapsed_seconds": now - started,
                 }
+                if config.is_f9:
+                    record.update(n_refs=f9_count(step-1, config.seed), backbone_lr=optimizer.param_groups[0]["lr"])
                 if is_log:
                     last_log_t, last_log_step = now, step
                 if is_val:
@@ -961,13 +1058,13 @@ def run(args):
     print(f"finished: {out}")
 
 
-def main():
+def parse_args(f9=False, argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", default="data/prepared")
     parser.add_argument("--vae", default="runs/VAE/p0-b1e3/last.pt")
     parser.add_argument("--output", default="")
     for field in TrainE2EConfig.__dataclass_fields__.values():
-        if field.name == "gpu_cache":
+        if field.name in ("gpu_cache", "f9_scratch", "no_local_null", "local_only"):
             continue
         parser.add_argument(f"--{field.name.replace('_', '-')}", type=type(field.default), default=field.default)
     parser.add_argument("--no-gpu-cache", dest="gpu_cache", action="store_false",
@@ -975,7 +1072,32 @@ def main():
     parser.add_argument("--resume", default="", help="checkpoint to resume model/optimizer/ema/step/stats from")
     parser.add_argument("--bench-steps", type=int, default=0, help="run timed benchmark and exit (no files written)")
     parser.add_argument("--overfit-steps", type=int, default=0, help="run small overfit check and exit (no files written)")
-    run(parser.parse_args())
+    parser.set_defaults(f9_scratch=False, no_local_null=False, local_only=False)
+    if f9:
+        parser.add_argument("--from-scratch", dest="f9_scratch", action="store_true",
+                            help="randomly initialize all flow weights and train both groups at full lr")
+        parser.set_defaults(data="data/prepared_hwdb1_all",
+                            writers_per_batch=24, chars_per_writer=32, lr=3e-4,
+                            depth=16, d_model=256, heads=8, ffn=1024, ref_hidden=256,
+                            ref_min=8, ref_max=32, gpu_cache=False,
+                            f9_init=None)
+    args = parser.parse_args(argv)
+    if f9:
+        default_out = "runs/flow/f9/warm/train"
+        if args.f9_scratch:
+            if args.f9_init is not None or args.resume:
+                parser.error("--from-scratch cannot be combined with --resume or --f9-init")
+            args.f9_init = ""
+            args.backbone_scale = 1.0
+            default_out = "runs/flow/f9/large"
+        else:
+            args.f9_init = args.f9_init or "runs/flow/f8/last.pt"
+        args.output = args.output or (str(Path(args.resume).parent) if args.resume else default_out)
+    return args
+
+
+def main(f9=False):
+    run(parse_args(f9))
 
 
 if __name__ == "__main__":

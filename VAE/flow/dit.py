@@ -60,16 +60,16 @@ def modulate(x, shift, scale):
 class JointBlock(nn.Module):
     """Self-attention over reference + spatial tokens, then an FFN, both adaLN-Zero."""
 
-    def __init__(self, config: DiTConfig):
+    def __init__(self, config: DiTConfig, *, spatial_only: bool = False):
         super().__init__()
         d = config.d_model
         self.heads = config.heads
         self.norm_spatial = nn.LayerNorm(d, elementwise_affine=False)
         self.norm_ref = nn.LayerNorm(d, elementwise_affine=False)
         self.spatial_qkv = nn.Linear(d, d * 3)
-        self.ref_qkv = nn.Linear(d, d * 3)
+        self.ref_qkv = None if spatial_only else nn.Linear(d, d * 3)
         self.spatial_out = nn.Linear(d, d)
-        self.ref_out = nn.Linear(d, d)
+        self.ref_out = None if spatial_only else nn.Linear(d, d)
         self.norm_ffn = nn.LayerNorm(d, elementwise_affine=False)
         self.ffn = nn.Sequential(nn.Linear(d, config.ffn), nn.GELU(), nn.Linear(config.ffn, d))
         self.modulation = nn.Sequential(nn.SiLU(), nn.Linear(d, d * 6))
@@ -81,26 +81,33 @@ class JointBlock(nn.Module):
             self.modulation(embedding)[:, None].chunk(6, dim=-1)
         d = self.heads
         batch, n_spatial, _ = spatial.shape
-        n_ref = refs.shape[1]
-
         q_s, k_s, v_s = self.spatial_qkv(modulate(self.norm_spatial(spatial), shift_a, scale_a)).chunk(3, dim=-1)
-        q_r, k_r, v_r = self.ref_qkv(modulate(self.norm_ref(refs), shift_a, scale_a)).chunk(3, dim=-1)
 
         def heads(x):
             return x.reshape(batch, -1, d, x.shape[-1] // d).transpose(1, 2)
 
-        q = heads(torch.cat([q_r, q_s], dim=1))
-        k = heads(torch.cat([k_r, k_s], dim=1))
-        v = heads(torch.cat([v_r, v_s], dim=1))
+        if self.ref_qkv is None:
+            if refs is not None or ref_mask is not None:
+                raise ValueError("spatial-only blocks cannot accept reference tokens")
+            n_ref = 0
+            q, k, v = map(heads, (q_s, k_s, v_s))
+        else:
+            n_ref = refs.shape[1]
+            q_r, k_r, v_r = self.ref_qkv(modulate(self.norm_ref(refs), shift_a, scale_a)).chunk(3, dim=-1)
+            q = heads(torch.cat([q_r, q_s], dim=1))
+            k = heads(torch.cat([k_r, k_s], dim=1))
+            v = heads(torch.cat([v_r, v_s], dim=1))
         mask = None
         if ref_mask is not None:
-            valid = torch.cat([ref_mask, torch.ones(batch, n_spatial, dtype=torch.bool, device=ref_mask.device)], 1)
-            mask = valid[:, None, None, :]
+            # Boolean validity (f5-f8) or additive per-reference bias (f9).
+            fill = True if ref_mask.dtype == torch.bool else 0.0
+            mask = F.pad(ref_mask, (0, n_spatial), value=fill)[:, None, None, :]
         attended = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         attended = attended.transpose(1, 2).reshape(batch, n_ref + n_spatial, -1)
 
         spatial = spatial + gate_a * self.spatial_out(attended[:, n_ref:])
-        refs = refs + gate_a * self.ref_out(attended[:, :n_ref])
+        if self.ref_out is not None:
+            refs = refs + gate_a * self.ref_out(attended[:, :n_ref])
 
         hidden = modulate(self.norm_ffn(spatial), shift_f, scale_f)
         spatial = spatial + gate_f * self.ffn(hidden)
