@@ -23,8 +23,8 @@ def parse_args(argv=None):
     ])
     args.output = "runs/flow/f9/small"
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ("data", "vae", "device"):
-        parser.add_argument("--" + name, default=getattr(args, name))
+    for name in ("data", "vae", "device", "latent_cache"):
+        parser.add_argument("--" + name.replace("_", "-"), default=getattr(args, name))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output", default=args.output, help="new run directory (default: %(default)s)")
     mode.add_argument("--resume", default="", help="continue a full width-128 scratch checkpoint in place")

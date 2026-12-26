@@ -22,11 +22,13 @@ from VAE.data import GlyphStore
 from VAE.flow.aug import PseudoWriterAugConfig, apply_pseudo_writer_aug
 from VAE.flow.data import LatentStats
 from VAE.flow.e2e_dit import E2EDiTConfig, E2EDiTFlow, sample_cfg
+from VAE.flow.latent_cache import cache_key, load_cache, save_cache
 from VAE.model import GlyphVAE, VAEConfig
 
 
 REFSWAP_CHARS = ["\u8d66", "\u83bd", "\u8d4b", "\u5e08", "\u6167", "\u6e34"]
 REFSWAP_VAL_WRITERS = [0, 3, 7, 12, 18]
+DEFAULT_LATENT_CACHE = Path("runs/flow/cache/p0-hwdb1-all-bf16-v1.npz")
 
 
 @dataclass
@@ -117,26 +119,31 @@ class SplitTensorStore:
     """Contiguous image/label/writer-range tables for one split."""
 
     def __init__(self, store: GlyphStore, split: str, device: torch.device, on_gpu: bool,
-                 pin_images: bool = True):
+                 pin_images: bool = True, *, load_images: bool = True):
         writers = [w for w in store.writers if w["split"] == split]
+        self.store, self.writers = store, writers
         total = sum(len(w["labels"]) for w in writers)
         size = store.image_size
-        img_np = np.empty((total, size, size), dtype=np.uint8)
+        img_np = np.empty((total, size, size), dtype=np.uint8) if load_images else None
         labels, starts, lengths = [], [], []
         offset = 0
         for writer in writers:
             n = len(writer["labels"])
             # Copy immediately before GlyphStore's bounded LRU cache closes old mmaps.
-            img_np[offset:offset + n] = store.writer_images(writer)
+            if load_images:
+                img_np[offset:offset + n] = store.writer_images(writer)
             labels.append(np.asarray(writer["labels"], dtype=np.int64))
             starts.append(offset)
             lengths.append(n)
             offset += n
 
         lab_np = np.concatenate(labels, axis=0)
-        img_t = torch.from_numpy(img_np)
+        img_t = torch.from_numpy(img_np) if load_images else None
         lab_t = torch.from_numpy(lab_np)
-        if on_gpu and device.type == "cuda":
+        if not load_images:
+            self.images = None
+            self.labels = lab_t.to(device)
+        elif on_gpu and device.type == "cuda":
             self.images = img_t.to(device)
             self.labels = lab_t.to(device)
         else:
@@ -196,7 +203,7 @@ def preencode_train_latents(
 def compute_latent_stats(vae: GlyphVAE, train_data: SplitTensorStore, device: torch.device,
                          use_amp: bool, count: int = 65_536,
                          cached_latents: torch.Tensor | None = None) -> LatentStats:
-    total = len(train_data.images_np)
+    total = len(cached_latents) if cached_latents is not None else len(train_data.images_np)
     pick = np.linspace(0, total - 1, min(count, total), dtype=np.int64)
     if cached_latents is not None:
         all_codes = cached_latents[torch.as_tensor(pick, device=cached_latents.device)].float().cpu()
@@ -330,13 +337,18 @@ def prepare_refswap_suite(
             pool = np.arange(s, s + l)
             labs = split_data.labels_np[pool]
             match = pool[labs == c]
-            real_img = split_data.images_np[match[0]].copy() if len(match) else np.full((64, 64), 255, np.uint8)
+            # A disk cache hit only needs original pixels for the five preview writers.
+            if split_data.images_np is None:
+                images = split_data.store.writer_images(split_data.writers[w])
+            else:
+                images = split_data.images_np[s:s + l]
+            real_img = images[match[0] - s].copy() if len(match) else np.full((64, 64), 255, np.uint8)
             others = pool[labs != c]
             take = rng.choice(others, size=n_refs, replace=False)
             per_writer.append({
                 "writer": w,
                 "real_img": real_img,
-                "ref_imgs": split_data.images_np[take],
+                "ref_imgs": images[take - s],
                 "ref_labels": split_data.labels_np[take],
             })
         suite.append({"char_id": c, "writers": per_writer})
@@ -855,6 +867,21 @@ def init_f9(model, base):
         raise ValueError("f8 flow configuration mismatch")
 
 
+def train_cache_path(args, config, latent_only):
+    option = getattr(args, "latent_cache", "auto")
+    if option == "off":
+        return None
+    if option == "auto":
+        if (latent_only and config.is_f9 and config.precision == "bf16"
+                and Path(args.data).resolve() == Path("data/prepared_hwdb1_all").resolve()
+                and Path(args.vae).resolve() == Path("runs/VAE/p0-b1e3/last.pt").resolve()):
+            return DEFAULT_LATENT_CACHE
+        return None
+    if not latent_only:
+        raise ValueError("--latent-cache needs CUDA, gpu_cache, no augmentation and no overfit diagnostic")
+    return Path(option)
+
+
 def run(args):
     device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else args.device)
     if device.type == "cuda":
@@ -903,12 +930,20 @@ def run(args):
     # With no augmentation, keep only latents and indexing tables on the GPU.
     use_cache = config.gpu_cache and device.type == "cuda" and config.p_aug < 1.0 and args.overfit_steps == 0
     latent_only = use_cache and config.p_aug == 0.0
+    cache_path = train_cache_path(args, config, latent_only)
+    if cache_path:
+        key = cache_key(store, args.vae, use_amp)
+    hit = cache_path is not None and cache_path.exists()
     train_data = SplitTensorStore(store, "train", device, on_gpu=config.gpu_cache and not latent_only,
-                                  pin_images=not latent_only)
+                                  pin_images=not latent_only, load_images=not hit)
 
     cached_latents = None
-    if use_cache:
+    if hit:
+        cached_latents = load_cache(cache_path, key, device)
+    elif use_cache:
         cached_latents = preencode_train_latents(vae, train_data, device, use_amp)
+        if cache_path:
+            save_cache(cache_path, key, cached_latents)
 
     base = None
     if config.f9_init and warm is None:
@@ -1063,6 +1098,7 @@ def parse_args(f9=False, argv=None):
     parser.add_argument("--data", default="data/prepared")
     parser.add_argument("--vae", default="runs/VAE/p0-b1e3/last.pt")
     parser.add_argument("--output", default="")
+    parser.add_argument("--latent-cache", default="auto", help="auto, off or a path for frozen train means (.npz)")
     for field in TrainE2EConfig.__dataclass_fields__.values():
         if field.name in ("gpu_cache", "f9_scratch", "no_local_null", "local_only"):
             continue
