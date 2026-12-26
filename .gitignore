@@ -5,11 +5,16 @@ __pycache__/
 *.pyd
 .Python
 
-##
+# Local workspace instructions and experiment notes
+/AGENTS.md
+/GOALS.md
+/STATE.md
+
+# Generated previews and manifests
 *.gif
 *.json
 
-###
+# Raw and prepared datasets
 data/
 
 # Virtual environments and packaging

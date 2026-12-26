@@ -1,5 +1,17 @@
 # VAE
 
+[Project overview](../README.md) · [Data preparation](../glyphprep/README.md) · [f9 training](flow/README.md)
+
+## Frozen p0 for f9
+
+The current generator loads `runs/VAE/p0-b1e3/last.pt` (handwriting only, β = 0.001) and freezes both encoder and decoder. It uses posterior means for handwriting and standard glyphs. The full HWDB1 dataset is used downstream. The separate blocked VAE provides an auxiliary writer retrieval measure in the [baseline comparison](../docs/f9-baselines.md).
+
+The repository does not include the trained weights. The example below trains a compatible VAE on the original subset. A new run produces different weights. Rebuild the latent cache and retrain downstream models when changing the encoder.
+
+```sh
+python -m VAE.train --data data/prepared --output runs/VAE/p0-b1e3 --standard-ratio 0 --beta 0.001 --steps 1000000 --batch-size 64 --device cuda
+```
+
 Standalone spatial VAE for reconstructing the repository's prepared glyph images. It depends on neither `DiT-flow/` nor `ocr/`.
 
 ## Model
@@ -11,7 +23,7 @@ Standalone spatial VAE for reconstructing the repository's prepared glyph images
 - **No skip connection** from encoder to decoder, so all reconstruction information must pass through the latent.
 - Default `base_channels=64` gives **8,157,577 parameters**; `--base-channels 32` gives 2,049,225.
 
-## Objective
+## Default objective
 
 ```text
 loss = MSE(reconstruction, image) + beta * KL(q(z|x) || N(0, I))
@@ -44,9 +56,9 @@ Validation always uses writer-split `val` images (unseen authors) for handwritin
 
 `best.pt` is selected by `val_handwriting.mse_mean` in both runs, so the two runs are comparable on the same criterion. Validation uses a forked RNG and a fixed seed; it does not perturb training randomness.
 
-## Run
+## Earlier p0 and p10 comparison runs
 
-```powershell
+```sh
 # Pure handwriting reconstruction
 python -m VAE.train --data data/prepared --output runs/VAE/p0 \
   --standard-ratio 0 --steps 1000000 --batch-size 64 --workers 4 --device cuda
@@ -59,10 +71,10 @@ python -m VAE.train --data data/prepared --output runs/VAE/p10 \
 Outputs: `run.json`, `metrics.jsonl`, `previews/<split>_<step>.png` (input / mean-decoded / sampled), `last.pt`, `best.pt`. SIGINT/SIGTERM finishes the current step and saves a checkpoint. Resume must repeat the saved CLI settings and the same device type:
 
 ```powershell
-python -m VAE.train --data data/prepared --output runs/VAE/p0 --resume runs/VAE/p0/last.pt ...same flags...
+python -m VAE.train --data data/prepared --output runs/VAE/p0 --resume runs/VAE/p0/last.pt --standard-ratio 0 --steps 1000000 --batch-size 64 --workers 4 --device cuda
 ```
 
-## Results (2026-11-23, stopped at ~130k steps)
+## Historical reconstruction results (2026-11-23, stopped at ~130k steps)
 
 Full validation split (89,796 images, unseen writers); `IoU` and `ink MAE` use the same
 ink threshold (grey < 96); `rate` is `KL` converted to bits per image.
@@ -76,7 +88,7 @@ ink threshold (grey < 96); `rate` is `KL` converted to bits per image.
 
 `retrieval top-1` is leave-one-writer-out nearest neighbour among 256 characters × 24
 validation writers (chance ≈ 0.4 %). `grid4`'s weights were removed at the user's request;
-only `runs/VAE/grid4_retrieval.json` and its log survive.
+the table records the original measurements.
 
 Findings:
 
@@ -86,8 +98,8 @@ Findings:
 2. **Narrower latents trade fidelity for character separability.** Retrieval rises
    21.9 % → 38.4 % → 48.6 % as the bottleneck shrinks 256 → 128 → 64, while IoU falls.
    A larger latent keeps appearance (writer, thickness) and that hurts cross-writer retrieval.
-3. **No writer overfitting.** Training and validation MAE differ by ≈ 0.02 at equal steps,
-   and 8.16 M parameters (≈ 16 MB fp16) cannot hold 800 k images.
+3. **Small reconstruction gap.** Training and validation MAE differed by ≈ 0.02 at equal steps.
+   This measures reconstruction only. The downstream generator needs its own writer-level evaluation.
 4. **Printed glyphs: shape transfers, ink does not.** On the standard bank IoU is 0.74–0.88
    but ink MAE is 45–63 (handwriting: 9–10), i.e. reconstructions are structurally right and
    too light. This is out-of-distribution behaviour, not a memorisation measure.
@@ -105,7 +117,7 @@ a character-holdout run would be needed.
 python -m unittest discover -s VAE/tests -v
 ```
 
-Eleven local tests cover reparameterisation gradients, analytic KL values and reductions, finite gradients, small-batch overfit, ratio determinism, split isolation, validation RNG restoration, and exact checkpoint resume. They use synthetic 16×16 images only.
+Local tests cover reparameterisation gradients, analytic KL values and reductions, finite gradients, small-batch overfit, ratio determinism, split isolation, validation RNG restoration, and exact checkpoint resume. They use synthetic 16×16 images only.
 
 ## Known limitations
 

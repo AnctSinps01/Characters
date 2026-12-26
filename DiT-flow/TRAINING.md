@@ -1,17 +1,19 @@
 # 训练操作
 
-所有命令都在 `DiT-flow/` 内（有 `src/` 的这一层）运行，先从仓库根目录执行 `cd DiT-flow`；只有第 3 步的数据准备在仓库根目录运行。以下路径相对于 `DiT-flow/`；公共依赖、字体、原始数据和预处理数据位于上一级仓库根目录，训练结果使用根目录下的 `runs/DiT-flow/`。
+仅用于 [Glyph2Hand 像素模型](README.md)。[f9 的数据和训练入口](../VAE/flow/README.md)另有说明。
 
-## 1. 新建文件夹，放入文件
+第 1、3 步的预处理命令在仓库根目录运行。第 2 步和第 4 步起的命令在 `DiT-flow/` 内运行。以下路径相对于 `DiT-flow/`；公共依赖、字体、原始数据和预处理数据位于上一级仓库根目录，训练结果使用根目录下的 `runs/DiT-flow/`。
+
+## 1. 检查字体与 HWDB1.1 训练集
 
 | 新建路径 | 放什么 |
 |---|---|
-| `../fonts/` | 放入文津宋体标准版 [WenJinMinchoP0-Regular.ttf](https://github.com/takushun-wu/WenJinMincho/blob/main/ttf/WenJinMinchoP0-Regular.ttf)，打开链接后点击 Download raw file 下载 |
+| `../fonts/` | 仓库已附文津宋体标准版 [WenJinMinchoP0-Regular.ttf](https://github.com/takushun-wu/WenJinMincho/blob/main/ttf/WenJinMinchoP0-Regular.ttf)，打开链接后点击 Download raw file 下载 |
 | `../data/gnt/` | 放入下面两个训练集压缩包解压得到的 `.gnt` 文件，保留原文件名；不要放 Test 数据 |
 
 训练集：[Part1](https://nlpr.ia.ac.cn/databases/Download/Offline/CharData/Gnt1.1TrainPart1.zip)、[Part2](https://nlpr.ia.ac.cn/databases/Download/Offline/CharData/Gnt1.1TrainPart2.zip)。数据可以等复制到服务器后再下载、解压到 `../data/gnt/`。
 
-在仓库根目录运行 `bash scripts/prepare_dataset.sh` 可一次完成下载、解压和 `glyphprep.prepare`（默认 `data/gnt/`、`data/downloads/`、`data/prepared/`，用 `--data-root` 换位置；`--skip-prepare` 只到解压，`--python` 指定解释器）。手工下载的 ZIP 仍按上表放置。
+在仓库根目录运行 `bash scripts/prepare_dataset.sh` 可一次完成下载、解压和 `glyphprep.prepare`（默认 `data/gnt/`、`data/downloads/`、`data/prepared/`，用 `--data-root` 换位置；`--skip-prepare` 只到解压，`--python` 指定解释器）。手工准备时将解压后的 GNT 放在上表所列目录。两种方式任选其一，已有清单可跳过第 3 步。
 
 ## 2. 复制项目，安装依赖
 
@@ -32,9 +34,9 @@ python -m glyphprep.prepare --gnt-root data/gnt --font fonts/WenJinMinchoP0-Regu
 
 自动生成 `data/prepared/`：`writers/` 放手写图，`standards.npy` 放标准字图，`manifest.json` 放样本清单和训练/验证划分。首次运行时该目录应不存在或为空。
 
-## 4. 先训练 100 步
+## 4. 检查前 100 步与存档
 
-模型和训练参数直接改 `src/config.py`。当前默认每样本 4 个参考，调整 `min_references`/`max_references` 后在范围内均匀整数抽样。图像尺寸和参考上限请在处理数据前确定。每 batch 更新一次；风格读取逐一配对的参考手写和标准字形，两侧独立投影后直接做多层联合注意力，输出相减、补位置，再经一层 CA 浓缩。目标标准字经独立内容编码器保留空间 token，主干从纯高斯噪声生成。训练和验证目标均为 flow MSE，完整公式见 [README](README.md)。
+模型和训练参数直接改 `src/config.py`。当前默认每样本 4 个参考，调整 `min_references`/`max_references` 后在范围内均匀整数抽样。图像尺寸和参考上限请在处理数据前确定。每 batch 更新一次；风格读取逐一配对的参考手写和标准字形，两侧独立投影后直接做多层联合注意力，输出相减、补位置，再经一层 CA 浓缩。目标标准字经独立内容编码器保留空间 token，主干从纯高斯噪声生成。默认训练和验证目标均为 flow MSE，完整公式见 [README](README.md)。
 
 训练启动时自动把 `../data/prepared/` 的全部字图加载到共享内存，打印实际占用 GiB；多个 worker 共用一份。要把字图改为常驻显存，将 `src/config.py` 中的 `preload_to_gpu` 改成 `True`；此时自动使用 `workers=0`。这个开关对旧检查点续训也生效。训练器兼容 PyTorch 2.3 的 `torch.cuda.amp.GradScaler` 和新版本的 `torch.amp.GradScaler`，更新训练代码后无需重新 prepare。
 
@@ -55,7 +57,7 @@ python -m src.train --data ../data/prepared --output ../runs/DiT-flow/first --de
 
 ## 5. 继续训练 / 中断后恢复
 
-续训使用检查点保存的配置；修改 `src/config.py` 中的模型和训练超参数只影响新训练。运行方式开关 `preload_to_gpu` 例外，始终读取当前配置；`--device`、`--workers` 和 `--stop-after` 也可以在续训时指定。`--stop-after` 是绝对优化器步数，不改变保存的总步数或学习率日程。
+续训使用检查点保存的配置；修改 `src/config.py` 中的模型和训练超参数只影响新训练。标准字替换概率默认从检查点恢复。风格正则的权重与范数目标取本次配置，非默认选项请在续训时重新指定。运行方式开关 `preload_to_gpu` 始终读取当前配置；`--device`、`--workers` 和 `--stop-after` 也可以在续训时指定。`--stop-after` 是绝对优化器步数，不改变保存的总步数或学习率日程。
 
 当前架构为纯噪声 flow、配对参考双路联合注意力、独立目标内容编码和双 CA 主干，检查点版本为 6。版本 1/2/3/4/5 权重或训练设置不兼容，不能直接续训；请去掉 `--resume` 并使用新的输出目录重新训练。已有灰度预处理数据只要尺寸与字符数量满足配置即可复用；参考标准字直接按字符标签从原有 `standards.npy` 提取，无需重新 prepare。
 
@@ -63,7 +65,7 @@ python -m src.train --data ../data/prepared --output ../runs/DiT-flow/first --de
 python -m src.train --data ../data/prepared --output ../runs/DiT-flow/first --resume ../runs/DiT-flow/first/last.pt --device cuda
 ```
 
-在训练循环中按 `Ctrl+C` 后，会完成当前优化器步、跳过该步验证并保存 `last.pt`，等保存完成再退出。强杀进程或一般运行异常只保留此前成功保存的检查点。训练结果都在仓库根目录的 `runs/DiT-flow/first/`，退租前复制回来。
+在训练循环中按 `Ctrl+C` 后，会完成当前优化器步、跳过该步验证并保存 `last.pt`，等保存完成再退出。强杀进程或一般运行异常只保留此前成功保存的检查点。训练结果都在仓库根目录的 `runs/DiT-flow/first/`。
 
 调整目录路径不改变数据格式，已有 `data/prepared/` 可复用。只有当前版本 6 的检查点支持 `--resume`；旧运行结果请保留，使用新的输出目录训练当前架构。
 

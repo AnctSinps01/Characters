@@ -1,5 +1,7 @@
 # 代码结构
 
+[像素模型](../README.md) · [训练与续训](../TRAINING.md) · [当前 f9](../../VAE/flow/README.md)
+
 本目录包含模型组件、数据处理和训练入口。模块命令的运行根目录是 `DiT-flow/`。
 
 - `reference_encoder.py`：读取逐一配对的参考手写图和标准字形。两侧独立 patch 投影后分别加二维位置和类型嵌入，直接经过 `local_depth` 层双路联合注意力；两侧输出相减，补回二维位置，再用恰好一层 CA/FFN 浓缩为 `Z=description_tokens` 个描述。查询和浓缩输出不加位置；各对描述直接拼为 `N·Z` 个风格 token。
@@ -13,6 +15,7 @@
 - `train.py`：共享训练入口，在 `DiT-flow/` 内运行 `python -m src.train`；全量、单作者、缩小数据集训练共用配对参考、训练、验证预览和续训路径。
 - `../train-single/train.py`：单作者拟合入口，自动选字符最多的训练作者，由 `train-single/config.py` 限制固定字符子集。
 - `../train-half/train.py`：按其目录 `config.py` 的 `DATASET_SIZE` 缩减作者和各作者字符池，用于缩小规模拟合。两种拟合模式均在所选训练池中评估，选择记录于检查点，续训恢复保存的选择。
+- [style_reg.py](style_reg.py) 计算空风格能量、批均值、有效秩和 token 范数正则。默认权重均为零。
 - `diagnostics.py`：裁剪前梯度范数、参数/模块诊断和安全裁剪；范数归约溢出时以 float64 重算，真实非有限梯度交由训练器停止或重试。
 
-模型和训练参数集中在 `config.py` 的两个 dataclass。完整默认值、张量接口、位置编码、初始化、损失、采样及版本 `6` 检查点规则见 [主 README](../README.md)，操作见 [训练说明](../TRAINING.md)。每 batch 更新一次，目标只有 flow MSE。新训练读取默认值，续训恢复保存设置；`preload_to_gpu` 始终读取当前配置，设备、worker 和提前结束步可由命令行指定。旧版本 `1..5` 模型不兼容，需使用新输出目录重新训练；已有预处理数据可继续使用。
+模型和训练参数集中在 `config.py` 的两个 dataclass。完整默认值、张量接口、位置编码、初始化、损失、采样及版本 `6` 检查点规则见 [主 README](../README.md)，操作见 [训练说明](../TRAINING.md)。每 batch 更新一次，默认目标为 flow MSE。新训练读取默认值，续训恢复保存的架构与训练日程。正则项权重和范数目标取本次配置。`preload_to_gpu` 始终读取当前配置，设备、worker 和提前结束步可由命令行指定。旧版本 `1..5` 模型不兼容，需使用新输出目录重新训练；已有预处理数据可继续使用。

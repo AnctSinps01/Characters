@@ -166,9 +166,10 @@ class PairTrainingTests(unittest.TestCase):
             with patch("pairs.distance_fields", wraps=distance_fields) as transform:
                 self.run_training([*self.common(root), "--output", root / "run", "--stop-after", 1])
                 self.assertGreater(transform.call_count, 0)
-            run = json.loads((root / "run" / "run.json").read_text())
+            run = json.loads((root / "run" / "run.json").read_text(encoding="utf-8"))
             self.assertEqual(run["loss"]["similarity_weight"], 1)
             self.assertEqual(run["loss"]["distance_weight"], 1)
+            self.assertEqual(run["loss"]["smoothness_weight"], LossConfig().smoothness_weight)
             self.assertNotIn("folding_weight", run["loss"])
             saved = torch.load(root / "run" / "last.pt", weights_only=True)
             values = saved["validation"]
@@ -176,7 +177,7 @@ class PairTrainingTests(unittest.TestCase):
             self.assertGreater(values["reverse_distance"], 0)
             self.assertAlmostEqual(values["distance"], values["forward_distance"] + values["reverse_distance"], places=6)
             self.assertAlmostEqual(values["total"], values["similarity"] + values["distance"]
-                                   + 0.001*values["smoothness"], places=6)
+                                   + run["loss"]["smoothness_weight"] * values["smoothness"], places=6)
             checkpoint = root / "old.pt"
             for version in (1, 2):
                 torch.save({"kind": "twist-all-pair", "version": version}, checkpoint)
@@ -359,7 +360,7 @@ class PairTrainingTests(unittest.TestCase):
             self.assertNotIn("loss_config", best)
             self.assertEqual(set(after["optimizer"]["param_groups"][0]), {"params"})
             self.assertEqual(after["model_config"], before["model_config"])
-            run = json.loads((root / "run" / "run.json").read_text())
+            run = json.loads((root / "run" / "run.json").read_text(encoding="utf-8"))
             self.assertEqual(run["training"]["batch_size"], 2)
             self.assertEqual(run["loss"]["mse_uniform_ratio"], 0.2)
             self.assertEqual(after["validation"]["count"], 2)

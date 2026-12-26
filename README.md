@@ -1,40 +1,35 @@
-# 线条图变换实验
+# Characters · 少样本中文手写字生成
 
-本仓库保留两条独立路线：原有的手写字生成模型位于 [`DiT-flow/`](DiT-flow/README.md)；通用线条图连续几何变形模型位于 [`twist/`](twist/README.md)。`twist` 使用单个网络预测定常速度场，以 Scaling and Squaring 完成双向配准和插值。
+给定一位新写者的 **8、16 或 32 个手写字**、对应的标准字和一个目标标准字，生成该写者风格的 64×64 灰度字图。目标字不出现在参考中。当前实验按写者划分数据，验证字表中的字都在训练中出现过。
 
-## 目录
+**当前主线是 [VAE/flow 的纯局部 f9](VAE/flow/README.md)**。冻结的 p0 VAE 把字图编码为 4×8×8 的 latent。模型用目标标准字查询各参考字的局部写法，在 latent 空间生成手写字，再用 p0 解码。
 
-| 路径 | 用途 |
+## 从哪里开始
+
+| 任务 | 入口 |
 |---|---|
-| [`DiT-flow/`](DiT-flow/README.md) | 原 Glyph2Hand 的模型、配置、训练入口、测试和设计文档 |
-| [`twist/`](twist/README.md) | 通用线条图 Transformer 速度场配准、双向插值与 loss |
-| [`glyphprep/`](glyphprep/prepare.py) | 公共 CASIA-HWDB 数据准备：`python -m glyphprep.prepare` 生成 DiT-flow 和 twist 共用的 `data/prepared/` |
-| [`scripts/prepare_dataset.sh`](scripts/prepare_dataset.sh) | 一键下载、解压并准备数据 |
-| `fonts/` | 公共字体资源 |
-| [`One-DM/`](One-DM/README.md) | 保留原位置的参考项目 |
-| [`readme/`](readme/README.md) | 公共技术分析；原 DiT-flow 的 LaTeX 和 PDF 已移到 `DiT-flow/readme/` |
-| [`essays/`](essays/README.md) | 公共论文资料 |
-| [`requirements.txt`](requirements.txt) | 公共依赖，含 twist 距离场预处理使用的 SciPy |
-| `data/`、`runs/` | 数据和实验结果的根目录，按用途或实现分子目录；当前检出的仓库不含这些数据与结果 |
+| 准备 HWDB1.0–1.2 灰度字图、标准字和写者划分 | [数据处理](glyphprep/README.md) |
+| 了解 p0 的训练与重建误差 | [VAE](VAE/README.md) |
+| 训练 w128 或 w256、复用 latent 缓存、恢复检查点 | [f9 运行指南](VAE/flow/README.md) |
+| 查看大小模型对照、过拟合证据和评测方法 | [f9 基线](docs/f9-baselines.md) |
+| 了解早期全局与局部联合设计 | [f9 设计记录](VAE/flow/F9_DESIGN.md) |
 
-`data/prepared/` 是两条路线共用的数据集格式（`writers/*.npy`、`standards.npy`、`manifest.json`，版本 1），由 `glyphprep` 生成一次即可。`DiT-flow/src/data.py` 只负责加载已准备的数据并按书写者采样；梯度诊断等可复用工具仍保持原来的调用关系。
+两种宽度的原始实验均完成 100 万步。固定未见写者评测中，w256 后期的训练写者检索继续改善，未见写者检索却下降。保留 **w128 100 万步**和 **w256 10 万步**的 EMA 作为对照。提高 w256 的权重衰减仍需验证，最终要同时检查整页笔迹与单字结构。
 
-## 原实现的运行位置
+## 环境与测试
 
-原实现现在从 `DiT-flow/` 内运行，Python 包名仍为 `src`：
+在仓库根目录使用 Python 3.10+。正式训练需准备支持 BF16 的 CUDA 环境，先安装匹配设备的 PyTorch，再安装[项目依赖](requirements.txt)。以下测试可在 CPU 上运行，无需下载字库数据或训练权重。
 
-```bash
-cd DiT-flow
-python -m pip install -r ../requirements.txt
-python -m src.train --help
-python count_parameters.py
-python -m unittest discover -s tests -v
+```sh
+python -m pip install -r requirements.txt
+python -B -m unittest discover -s VAE/flow/tests -t . -q
 ```
 
-完整数据准备和训练命令见 [`DiT-flow/TRAINING.md`](DiT-flow/TRAINING.md)。移动目录不改变 Python 源码、模型结构或检查点格式；现有数据和检查点通过调整命令中的相对路径继续使用。
+仓库包含[标准字体](fonts/WenJinMinchoP0-Regular.ttf)和代码。原始及预处理数据放在 `data/`，模型、缓存、日志与生成结果放在 `runs/`，均需在本地另行准备。各训练命令使用独立输出目录。
 
-## twist 的当前目标
+## 其他路线
 
-输入两张近似同构的线条图 A、B，通过单个网络内堆叠 SA / CA / FFN 预测定常速度场，只保留边界置零。Scaling and Squaring 积分得到 A 走 t、B 反向走 1−t 的两张变形图，再以 (1−t)、t 加权生成轨迹。损失固定为双向图像相似度、双向距离场 Chamfer 和温和的速度梯度平滑，不需要真实变形场或中间帧标签。任务不依赖汉字标签；全数据集同字手写图配对训练见 [`twist/train-all-pair/`](twist/train-all-pair/README.md)。
-
-完整规划见 [`twist/DESIGN.md`](twist/DESIGN.md)。
+- [DiT-flow](DiT-flow/README.md) 在像素空间做条件生成，保留全量、缩小数据集和单作者拟合入口。
+- [twist](twist/README.md) 用两位写者的同一个字学习配准与插值。
+- [ocr](ocr/README.md) 是早期 3,755 类识别器，覆盖范围小于当前字表。
+- [One-DM 技术分析](docs/One-DM-technical-analysis.md) 记录外部实现与早期 Glyph2Hand 的对照。

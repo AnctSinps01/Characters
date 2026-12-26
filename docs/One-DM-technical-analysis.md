@@ -1,6 +1,6 @@
 # One-DM 技术解构：以公开代码为准
 
-阅读日期：2026-10-06。代码目录：`E:/Codes/torch/Characters/One-DM`。提交：`dde2205a70a2c70d1786503d198a795358c80ee4`。
+2026-10-06 阅读 [One-DM 固定版本](https://github.com/dailenson/One-DM/tree/dde2205a70a2c70d1786503d198a795358c80ee4)。第 11–12 节讨论当时的 [Glyph2Hand](../DiT-flow/README.md)。当前项目路线见 [f9 训练说明](../VAE/flow/README.md)。
 
 本文核对了数据加载、风格与内容编码、Transformer、U-Net、扩散采样、两阶段训练、OCR、配置与入口代码。论文依据为 [arXiv v2](https://arxiv.org/html/2409.04004v2)。论文结论、当前代码事实和对 Glyph2Hand 的建议分别说明。
 
@@ -57,7 +57,7 @@ flowchart TD
 
 训练还多出同作者的第二张参考及其高频图，供两个分支构造对比损失；生成条件只读取第一张。训练真值手写图经 VAE 编码、加噪后作为 U-Net 输入。
 
-调用关系：[训练入口](E:/Codes/torch/Characters/One-DM/train.py:59) → [Trainer](E:/Codes/torch/Characters/One-DM/trainer/trainer.py:32) → [UNetModel.forward](E:/Codes/torch/Characters/One-DM/models/unet.py:969) → [Mix_TR](E:/Codes/torch/Characters/One-DM/models/fusion.py:88)。
+调用关系：[训练入口](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/train.py#L59) → [Trainer](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/trainer/trainer.py#L32) → [UNetModel.forward](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/unet.py#L969) → [Mix_TR](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/fusion.py#L88)。
 
 ## 3. 数据：one-shot 指生成所需参考数量
 
@@ -83,7 +83,7 @@ flowchart TD
 - 原图、高频图和内容序列的补齐位置没有传入 attention padding mask。全白/全黑补齐仍会被编码和注意力读取，不能视为数学上被忽略。
 - loader 定义了 Laplacian 卷积核，但实际加载的是预生成 PNG；本仓库没有展示这些 PNG 的完整预处理过程。尤其不能从未使用的核定义推断有符号响应如何被缩放或截断为 uint8。
 
-依据：[采样与读取](E:/Codes/torch/Characters/One-DM/data_loader/loader.py:69)、[批处理](E:/Codes/torch/Characters/One-DM/data_loader/loader.py:140)、[推理参考选择](E:/Codes/torch/Characters/One-DM/data_loader/loader.py:203)、[推理字符映射](E:/Codes/torch/Characters/One-DM/data_loader/loader.py:253)。
+依据：[采样与读取](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/data_loader/loader.py#L69)、[批处理](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/data_loader/loader.py#L140)、[推理参考选择](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/data_loader/loader.py#L203)、[推理字符映射](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/data_loader/loader.py#L253)。
 
 ## 4. 风格编码：保留二维局部证据，再做整图交互
 
@@ -117,7 +117,7 @@ w_j=\operatorname{sigmoid}(a^\top f_j+b),\qquad
 
 高频分支强调轮廓变化，但“高频”等于“纯风格”并不成立：字符结构和背景噪声也可以产生高频响应，风格与内容的分离主要还依赖训练目标。
 
-依据：[分支构造与特征提取](E:/Codes/torch/Characters/One-DM/models/fusion.py:47)、[空洞卷积](E:/Codes/torch/Characters/One-DM/models/resnet_dilation.py:15)、[门控位置](E:/Codes/torch/Characters/One-DM/models/fusion.py:107)。
+依据：[分支构造与特征提取](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/fusion.py#L47)、[空洞卷积](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/resnet_dilation.py#L15)、[门控位置](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/fusion.py#L107)。
 
 ## 5. 内容与融合：每个目标字符对应一个条件 token
 
@@ -157,7 +157,7 @@ Q 来自目标字符 token，K/V 来自相应风格分支。没有 causal mask�
 
 这是对公开英文结构在 L=1 时的数学推论，不是对未公开中文实现的断言。
 
-依据：[实际融合](E:/Codes/torch/Characters/One-DM/models/fusion.py:125)、[decoder 每层](E:/Codes/torch/Characters/One-DM/models/transformer.py:232)。
+依据：[实际融合](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/fusion.py#L125)、[decoder 每层](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/transformer.py#L232)。
 
 ## 6. U-Net：两个空间尺度，四处条件注意力
 
@@ -187,7 +187,7 @@ Q 来自目标字符 token，K/V 来自相应风格分支。没有 causal mask�
 
 它借用了 Stable Diffusion 的 VAE 和 LDM 结构思路，但没有从 SD 载入预训练 U-Net 或 CLIP 文本编码器。这个任务的条件网络和生成 U-Net 是单独构建和训练的。
 
-依据：[构造参数](E:/Codes/torch/Characters/One-DM/train.py:60)、[U-Net 构造](E:/Codes/torch/Characters/One-DM/models/unet.py:773)、[空间 Transformer](E:/Codes/torch/Characters/One-DM/models/unet.py:224)、[时间注入](E:/Codes/torch/Characters/One-DM/models/unet.py:519)。
+依据：[构造参数](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/train.py#L60)、[U-Net 构造](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/unet.py#L773)、[空间 Transformer](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/unet.py#L224)、[时间注入](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/unet.py#L519)。
 
 ## 7. 第一阶段：潜空间噪声回归 + 两个风格对比损失
 
@@ -240,7 +240,7 @@ U-Net 输出 ε̂，重建名义下的损失实际上是：
 
 预训练方面，三条 CNN 初始化调用了 torchvision ResNet18 ImageNet 权重，但替换后的单通道首层初始为随机；若按 README 传入 `--feat_model`，额外权重只加载到原图分支 `Feat_Encoder`，并将其首层三通道权重平均为单通道。CNN 参数继续参与训练；VAE 冻结。
 
-依据：[训练损失](E:/Codes/torch/Characters/One-DM/trainer/trainer.py:42)、[投影与均值池化](E:/Codes/torch/Characters/One-DM/models/fusion.py:88)、[SupConLoss](E:/Codes/torch/Characters/One-DM/models/loss.py:16)、[加噪](E:/Codes/torch/Characters/One-DM/models/diffusion.py:57)。
+依据：[训练损失](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/trainer/trainer.py#L42)、[投影与均值池化](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/fusion.py#L88)、[SupConLoss](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/loss.py#L16)、[加噪](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/diffusion.py#L57)。
 
 ## 8. OCR 微调：通过五步去噪约束可读性
 
@@ -262,7 +262,7 @@ U-Net 输出 ε̂，重建名义下的损失实际上是：
 
 这五步不在 `no_grad()` 下。冻结 OCR 参数不等于切断 OCR 对输入的导数；正是这个导数把字符正确性反馈给生成网络。
 
-依据：[微调](E:/Codes/torch/Characters/One-DM/trainer/trainer.py:74)、[可求导 DDIM](E:/Codes/torch/Characters/One-DM/models/diffusion.py:70)、[潜空间 OCR](E:/Codes/torch/Characters/One-DM/models/recognition.py:4)。
+依据：[微调](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/trainer/trainer.py#L74)、[可求导 DDIM](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/diffusion.py#L70)、[潜空间 OCR](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/recognition.py#L4)。
 
 ## 9. 推理：50 步 DDIM，条件可缓存但代码没有缓存
 
@@ -287,7 +287,7 @@ z_s=\sqrt{\bar\alpha_s}\hat z_0+
 
 每个目标词都会重新从各作者目录抽参考，跨词笔迹/墨色不一致可能部分来自参考变化，不能全部归因于扩散噪声。
 
-依据：[噪声与宽度分配](E:/Codes/torch/Characters/One-DM/test.py:111)、[DDIM](E:/Codes/torch/Characters/One-DM/models/diffusion.py:109)、[每步条件重算](E:/Codes/torch/Characters/One-DM/models/unet.py:983)。
+依据：[噪声与宽度分配](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/test.py#L111)、[DDIM](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/diffusion.py#L109)、[每步条件重算](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/unet.py#L983)。
 
 ## 10. 复现时应区分设计与实现问题
 
@@ -295,31 +295,31 @@ z_s=\sqrt{\bar\alpha_s}\hat z_0+
 
 **梯度检查点没有保存随机数状态。** 自定义 `CheckpointFunction` 在 backward 时重新执行 forward，没有保存和恢复 dropout 的随机数状态；但实际 SpatialTransformer 默认启用该 checkpoint，内部 dropout=0.1。因此重新计算可能使用不同 mask。局部 CPU 对照中，同一 seed 的普通路径与 checkpoint 路径前向完全相同，但 4096 个输入元素中有 696 个梯度不同。这证明了该 checkpoint 对带 dropout 计算的复算问题；未测其端到端效果影响。复用代码时应优先换成正确保留 RNG 状态的标准 checkpoint，或另行控制随机层。
 
-依据：[自定义 checkpoint](E:/Codes/torch/Characters/One-DM/models/unet.py:15)、[实际启用处](E:/Codes/torch/Characters/One-DM/models/unet.py:225)。
+依据：[自定义 checkpoint](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/unet.py#L15)、[实际启用处](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/unet.py#L225)。
 
 **OCR 只冻结参数，没有设置 eval。** 入口调用 `requires_grad_(False)`，未调用 `ocr_model.eval()`；该 OCR 有 BatchNorm 和 dropout。按 PyTorch 默认模式，它仍会使用训练态行为和更新 BN running statistics。若目标是固定识别器，应明确区分“参数不更新”和“推理模式”。
 
-依据：[OCR 加载](E:/Codes/torch/Characters/One-DM/train_finetune.py:83)、[识别器层](E:/Codes/torch/Characters/One-DM/models/recognition.py:30)。
+依据：[OCR 加载](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/train_finetune.py#L83)、[识别器层](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/recognition.py#L30)。
 
 **配置不等于已实现功能。** `NUM_IMGS`、`STYLE_ENCODER_LAYERS`、`WARMUP_ITERS` 没有实际控制这条模型调用链；风格层数来自 `Mix_TR` 默认值。梯度裁剪只出现在微调，scratch 没有。虽然定义并导入了 EMA 类，训练器没有创建和更新 EMA。没有 AMP 或学习率 scheduler。checkpoint 只保存模型 state_dict，不保存 optimizer、进度和 RNG，不能当成完整断点续训。
 
-依据：[scratch 更新](E:/Codes/torch/Characters/One-DM/trainer/trainer.py:59)、[微调裁剪](E:/Codes/torch/Characters/One-DM/trainer/trainer.py:107)、[保存内容](E:/Codes/torch/Characters/One-DM/trainer/trainer.py:200)。
+依据：[scratch 更新](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/trainer/trainer.py#L59)、[微调裁剪](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/trainer/trainer.py#L107)、[保存内容](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/trainer/trainer.py#L200)。
 
 **位置编码 buffer 较大。** 二维位置编码预生成 `1×512×500×500` 的 float32 buffer，占 512,000,000 字节，约 488.3 MiB。它不是可训练参数，但会随模型移动到设备，默认进入 state_dict；参考 64×352 时实际只用 4×22 范围。可以按需生成或缩小缓存，避免为很小的参考特征图常驻近半 GiB。
 
-依据：[二维位置编码](E:/Codes/torch/Characters/One-DM/models/transformer.py:342)。
+依据：[二维位置编码](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/transformer.py#L342)。
 
 **可调 η 的跳步公式需复查。** 当前采样把噪声系数写成 `η·sqrt(β_t(1-ᾱ_s)/(1-ᾱ_t))`。一般跳步 DDIM 对应的项应使用 `1-ᾱ_t/ᾱ_s`，只有相邻一步时它才等于 β_t。默认 η=0 时这项为零，不影响默认确定性 DDIM；用户启用 η>0 且跳步时，不能不加检查地按标准 DDIM 理解。
 
-依据：[采样噪声系数](E:/Codes/torch/Characters/One-DM/models/diffusion.py:134)。
+依据：[采样噪声系数](https://github.com/dailenson/One-DM/blob/dde2205a70a2c70d1786503d198a795358c80ee4/models/diffusion.py#L134)。
 
-**数据与评估支持不完整。** 当前 clone 未含训练数据、Unifont pickle 和预训练权重；预计算高频图的生成脚本未包含。验证函数只生成 `getting`、`both`、`success` 三个词的预览，没有计算论文 FID/GS。宽度由外部数据决定，loader 未保证 VAE 和 U-Net 各级所需的尺寸整除关系，迁移数据时需核对。仓库公开入口仍是英文，不是现成的 CASIA 中文训练脚本。
+**数据与评估支持不完整。** 当时的代码副本未含训练数据、Unifont pickle 和预训练权重；预计算高频图的生成脚本未包含。验证函数只生成 `getting`、`both`、`success` 三个词的预览，没有计算论文 FID/GS。宽度由外部数据决定，loader 未保证 VAE 和 U-Net 各级所需的尺寸整除关系，迁移数据时需核对。仓库公开入口仍是英文，不是现成的 CASIA 中文训练脚本。
 
-## 11. 和当前 Glyph2Hand 的具体关系
+## 11. 和早期 Glyph2Hand 的具体关系
 
-二者都试图从少量参考笔迹生成指定内容，任务重合是明确的。当前代码的差异主要在条件表示和生成路径。
+二者都试图从少量参考笔迹生成指定内容，任务重合是明确的。下表和公式保留阅读当时的像素模型，便于追溯条件表示和生成路径的变化。
 
-| 维度 | One-DM 当前公开代码 | Glyph2Hand 当前实现 |
+| 维度 | One-DM 当前公开代码 | Glyph2Hand 早期实现 |
 |---|---|---|
 | 参考语义 | 单张手写词图及其高频图 | 多个手写字与对应标准字成对输入 |
 | 参考聚合 | 两条独立空间 token 序列 | 每对压缩为 Z token，再汇总成 M token |
@@ -328,12 +328,12 @@ z_s=\sqrt{\bar\alpha_s}\hat z_0+
 | 目标内容来源 | 每一步都有 g | 仅通过起点 K★+σε 和后续流状态 |
 | 生成状态 | VAE 潜变量四通道 | 灰度像素单通道 |
 | 网络 | CNN U-Net + 注意力 | 带风格 CA 的 DiT |
-| 训练目标 | ε MSE + 两个 SupCon；后续加 CTC | 当前仅速度 MSE |
+| 训练目标 | ε MSE + 两个 SupCon；后续加 CTC | 仅速度 MSE |
 | 推理参考缓存 | 数学上可缓存，代码未做 | Euler 循环外编码一次 S |
 
-Glyph2Hand 默认配置当前是 Z=32、M=32、d=256，参考数在 1–16 间采样。目录调整后，其实现位于 `DiT-flow/`；做实验应以该目录中的实际配置为准。
+早期配置为 Z=32、M=32、d=256，参考数在 1–16 间采样。后来的 [DiT-flow](../DiT-flow/README.md) 从纯噪声出发，每对参考保留 24 个描述，目标内容单独编码。当前 [f9](../VAE/flow/README.md) 使用标准字查询局部配对特征。
 
-Glyph2Hand 起点是目标标准字加小噪声：
+早期 Glyph2Hand 起点是目标标准字加小噪声：
 
 \[
 x_0=K_\star+\sigma\epsilon,
@@ -346,7 +346,7 @@ x_0=K_\star+\sigma\epsilon,
 
 One-DM 的风格对比目标则给当前项目一个直接问题：如果只有像素速度损失，生成器是否会主要利用标准字起点，弱化参考风格？可用固定目标和噪声、交换作者参考的实验检查，而非只看训练损失下降。
 
-依据：[Glyph2Hand 参考编码](../DiT-flow/src/reference_encoder.py)、[flow 路径](../DiT-flow/src/flow.py)、[推理缓存](../DiT-flow/src/flow.py)。
+后续实现可对照 [Glyph2Hand 参考编码](../DiT-flow/src/reference_encoder.py)、[flow 路径](../DiT-flow/src/flow.py)、[推理缓存](../DiT-flow/src/flow.py)。
 
 ## 12. 最值得借鉴和优先验证的部分
 

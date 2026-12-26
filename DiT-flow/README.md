@@ -1,5 +1,9 @@
 # Glyph2Hand：DiT + flow matching 手写字生成
 
+这是早期像素空间实验。[当前 f9](../VAE/flow/README.md) 在冻结 VAE 的 latent 空间生成，使用独立的训练器和检查点。这里沿用 [HWDB1.1 子集](../glyphprep/README.md)，输出统一放在仓库根目录的 `runs/DiT-flow/`。
+
+从仓库根目录运行的示例见 [全量训练](train-full/code.md)、[缩小数据集](train-half/code.md) 和 [单作者拟合](train-single/code.md)。
+
 根据同一书写者的若干参考手写字、每个参考字对应的标准字形，以及目标标准字，从纯高斯噪声生成目标手写图。参考手写与参考标准分别投影后直接做多层双路联合注意力，输出相减并补回位置编码，再逐对浓缩为风格描述；目标标准字保留独立内容编码器。本说明对照当前 `src/` 实现，记录模型、数据、flow MSE 训练、推理与恢复行为；默认参数是实验设置，不代表已验证的生成质量。
 
 当前架构以本 README 和源码为准，服务器操作步骤见 [TRAINING.md](TRAINING.md)，源码索引见 [src/README.md](src/README.md)。[README.tex](readme/README.tex)、[README.pdf](readme/README.pdf) 及 `readme/README.v1-with-diagrams.*` 保留为历史设计，尚未同步本次双路联合注意力改动。通用线条图变形路线见 [../twist/](../twist/README.md)。
@@ -13,7 +17,7 @@
 ```bash
 python -m pip install -r requirements.txt
 PYTHONPATH=DiT-flow python -m src.train --help
-PYTHONPATH=DiT-flow python count_parameters.py
+python DiT-flow/count_parameters.py
 PYTHONPATH=DiT-flow python -m unittest discover -s DiT-flow/tests -p "test_[!p]*.py" -v
 ```
 
@@ -23,7 +27,7 @@ PYTHONPATH=DiT-flow python -m unittest discover -s DiT-flow/tests -p "test_[!p]*
 
 ## 历史交互演示
 
-`play.py` / `play.html` 按本次约定保持原样。该演示没有提供参考字对应的标准字形，调用接口与当前版本不兼容，暂不用于运行新架构；原 DiT-half 权重也不能加载到新模型。上面的测试命令只运行训练与模型测试，排除旧演示的 `test_play.py`。
+`play.py` / `play.html` 属于历史演示。该演示没有提供参考字对应的标准字形，调用接口与当前版本不兼容，暂不用于运行新架构；原 DiT-half 权重也不能加载到新模型。上面的测试命令只运行训练与模型测试，排除旧演示的 `test_play.py`。
 
 ## 模型接口与张量约定
 
@@ -115,7 +119,7 @@ L_flow = mean((predicted_velocity-u)²)
 
 同一纯噪声 `x0` 用于路径和监督速度。`build_flow_matching_batch(target_handwriting, noise=None, times=None)` 不接收标准字。均方误差平均全部样本、通道和像素，训练器以 FP32 计算此项。目标手写真值不加入参考集合；路径不是已知的自然字形变形轨迹。
 
-训练目标只有 **`L_train = L_flow`**。每个 batch 直接更新一次优化器；验证与预览也使用同一个 flow MSE。每个 batch 只编码一次内容和风格，供速度预测复用；验证结束后恢复模型原来的 train/eval 状态。
+默认训练目标为 **`L_train = L_flow`**。每批更新一次优化器。`--standard-episode-prob` 控制把参考和目标同时换成标准字的概率。可选的[风格正则](src/style_reg.py)通过 `--null-style-weight`、`--style-mean-weight`、`--style-rank-weight`、`--style-norm-weight` 设置权重，以上概率和权重默认均为 0。`--style-norm-target` 默认为 1。验证用 `val_loss` 记录 flow MSE，用 `val_total` 记录包含正则项的总损失。
 
 `sample_euler(model, target_standard, reference_handwriting, reference_standard, steps=..., noise=None, reference_mask=None)` 在 `no_grad` 下各编码一次内容和风格，从纯高斯噪声用 `J=steps` 个等长步积分：`t_j=j/J`、`x←x+v(x,t_j,content,style)/J`（最后一次网络时间为 `(J-1)/J`）。可显式传入 `noise` 复现相同起点。训练状态和积分中途不裁剪，只在返回时裁剪 `[-1,1]`；返回归一化张量，灰度映射由预览/调用方完成。
 
@@ -141,7 +145,7 @@ L_flow = mean((predicted_velocity-u)²)
 | `weight_decay` / `gradient_clip` | `0.01` / `1.0` | AdamW 衰减 / 梯度 L2 阈值 |
 | `precision` / `preload_to_gpu` / `workers` | `bf16` / `False` / `4` | CUDA 精度 / 字图常驻显存 / 训练加载 worker 数 |
 | `val_batches` / `validate_every` | `16` / `1000` | 验证 batch 数 / 验证间隔 |
-| `save_every` / `log_every` | `500` / `50` | `last.pt` 保存间隔 / 日志间隔 |
+| `save_every` / `log_every` | `2500` / `50` | `last.pt` 保存间隔 / 日志间隔 |
 | `sample_steps` / `seed` | `32` / `42` | 预览 Euler 步数 / 种子 |
 
 批量就是 `batch_size`（默认 `64`）。计数项须为正整数，`0<=warmup_steps<steps`、`workers>=0`、`min_references<=max_references`；LR 和裁剪阈值有限且为正，权重衰减有限且非负，最低 LR 比例在 `[0,1]`，精度仅接受 `fp32/fp16/bf16`，预加载开关须为布尔值。
@@ -195,6 +199,8 @@ CUDA 可选 BF16/FP16/FP32，启用 TF32 matmul/cuDNN；CPU 固定 FP32。只有
 
 ## 检查点与续训规则
 
+下列命令在 `DiT-flow/` 目录内执行。
+
 ```bash
 python -m src.train --data ../data/prepared --output ../runs/DiT-flow/first --device cuda --stop-after 100
 python -m src.train --data ../data/prepared --output ../runs/DiT-flow/first --resume ../runs/DiT-flow/first/last.pt --device cuda
@@ -202,9 +208,11 @@ python -m src.train --data ../data/prepared --output ../runs/DiT-flow/first --re
 
 必填 `--data`、`--output`；可选 `--resume`、`--device`（默认 `auto`：有 CUDA 则 CUDA，否则 CPU；也支持 `cuda:N`）、`--workers`、`--stop-after`。训练文件也支持从仓库根目录执行 `python DiT-flow/src/train.py ...`，参数路径仍相对当前工作目录；推荐统一从 `DiT-flow/` 运行模块入口。
 
+新实验可用 `--hidden-size`、`--num-heads`、`--local-depth`、`--content-depth` 和 `--generator-depth` 覆盖网络尺寸。续训沿用检查点架构。
+
 当前检查点版本 **6**，保存 `settings`、manifest 指纹、已完成步数、最优验证损失、当前模型、AdamW、GradScaler、CPU 和选定 CUDA 设备的 PyTorch RNG 状态。`best.pt` 也可续训，只有一套模型权重。版本 1/2/3/4/5 的旧架构或训练设置检查点在写输出前被明确拒绝，不能直接续训；原预处理数据满足尺寸和字符数要求时仍可复用。版本 6 包含配对参考的双路联合注意力参数、类型嵌入，以及当前 LayerScale 与 flow MSE 训练设置。
 
-续训恢复保存的模型与训练配置；修改当前 `config.py` 的架构、LR、种子等不会替换旧运行设置。例外是运行方式 `preload_to_gpu` 始终读取当前配置，不写入检查点 `settings`，而单独记在 `run.json`；`--device`、`--workers`、`--stop-after` 也可在续训时指定。必须满足保存步数 `< stop-after/总步数`，不能靠 `--stop-after` 延长已保存的总日程。
+续训恢复保存的模型与训练配置；修改当前 `config.py` 的架构、LR、种子等不会替换旧运行设置。标准字替换概率沿用检查点，命令行可覆盖。风格正则的权重和范数目标取本次配置，续训需重传之前的非默认选项。运行方式 `preload_to_gpu` 始终读取当前配置，不写入检查点 `settings`，而单独记在 `run.json`；`--device`、`--workers`、`--stop-after` 也可在续训时指定。必须满足保存步数 `< stop-after/总步数`，不能靠 `--stop-after` 延长已保存的总日程。
 
 新训练拒绝非空输出，只有配置/指纹一致、仅含 `run.json` 和空 `previews/` 的未开始运行可重试。续训允许新输出目录；非空旧目录须有一致的 `run.json`，且其中 `last.pt` 不能比所选恢复点新。从较早的 `best.pt` 回退时应选择新输出目录。
 

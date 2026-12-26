@@ -1,5 +1,7 @@
 # OCR
 
+This auxiliary ViT uses the [HWDB1.1 subset](../glyphprep/README.md). Its 3,755 labels cover only part of the 7,185-class [f9 benchmark](../docs/f9-baselines.md). Check the label mapping before inference. Keep failed samples in evaluation and assess missing strokes against the standard glyph and the writer's original image.
+
 Standalone handwritten Chinese character recognition, separate from `DiT-flow/` and `twist/`.
 
 ## Model

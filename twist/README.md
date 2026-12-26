@@ -1,5 +1,9 @@
 # twist
 
+[项目首页](../README.md) · [几何设计](DESIGN.md) · [配对训练](train-all-pair/README.md)
+
+twist 学习两个已知同字图像之间的变形。生成未提供手写真迹的目标字请使用 [f9](../VAE/flow/README.md)。两者可以共用预处理格式，模型权重与训练配置各自独立。
+
 单个 Transformer 配准网络：输入 A、B，层内堆叠 SA / CA / FFN 双流块，一次输出定常速度场。速度场只做边界置零，通过 Scaling and Squaring 积分，得到双向配准和任意 t∈[0,1] 的混合画面。白色为 +1，黑色为 −1，坐标为 [0,1]²。完整数学定义见 [DESIGN.md](DESIGN.md)。
 
 ## 文件
@@ -55,7 +59,7 @@ RegistrationStage(model_config)(A,B) 可单独预测与原图同分辨率的速�
 
 `num_blocks` 控制单个网络内的堆叠深度；`squaring_steps=n` 表示先缩放为 t/2ⁿ，再自复合 n 次，默认 7（128 倍小步复合）。中间查询支持标量或 [batch] 时间张量。A 沿 exp(tv) 采样，B 沿 exp(-(1-t)v) 采样，混合后严格以原始 A、B 为首尾。连续指数关系成立，离散积分和插值有数值误差。
 
-总损失有且只有三项，默认 `similarity + distance + 0.001*smoothness`：
+总损失有且只有三项，默认 `similarity + distance + 0.05*smoothness`：
 
 - `similarity`：正向 A(exp(v)) 与 B、反向 B(exp(-v)) 与 A 的梯度加权 MSE 相加。默认 80% 参考图边缘误差、20% 普通全图误差。
 - `distance`：双向距离场 Chamfer，相加而非平均。用 B 的软墨迹权重采样 D_A(exp(v))²，再用 A 的软墨迹权重采样 D_B(exp(-v))²；两侧分别按前景质量加 ε 归一化。黑色权重 1、白色 0、灰色保留墨迹覆盖程度。
@@ -80,7 +84,7 @@ python -m unittest discover -s twist/train-all-pair -p "test_*.py" -v
 训练完成后，从仓库根目录运行 [generate_all.py](generate_all.py)，将检查点路径替换成自己的 `best.pt` 或 `last.pt`：
 
 ```bash
-python twist/generate_all.py --checkpoint runs/twist-svf-audited/best.pt --device auto --output runs/twist-svf-audited/all-transitions
+python twist/generate_all.py --checkpoint runs/twist-svf-pixels/best.pt --device auto --output runs/twist-svf-pixels/all-transitions
 ```
 
 默认遍历 prepared 数据中全部汉字，**每个至少有两张有效样本的汉字随机选一对不同书写者的图，生成一份 GIF**。覆盖 train/val 合计样本，允许跨划分配对；不是生成全部两两组合。恒定图和缩放后恒定图不计入有效样本。配对由 `--seed` 固定。模型结构和图像分辨率从 version=3 检查点恢复，推理无需距离场；数据按 writer 扫描和按需读取，不加载全部字图到内存。
@@ -98,7 +102,7 @@ python twist/generate_all.py --checkpoint runs/twist-svf-audited/best.pt --devic
 中断后使用同一指令加 `--resume`，跳过已完成的汉字：
 
 ```bash
-python twist/generate_all.py --checkpoint runs/twist-svf-audited/best.pt --device auto --output runs/twist-svf-audited/all-transitions --resume
+python twist/generate_all.py --checkpoint runs/twist-svf-pixels/best.pt --device auto --output runs/twist-svf-pixels/all-transitions --resume
 ```
 
 续跑会校验检查点内容、manifest 和生成设置，避免混合不同实验；可以调小 `--batch-size`。需要换模型、随机种子、帧数或显示尺寸时使用新的输出目录。可用 `best.pt` 查看最佳验证模型，用 `last.pt` 查看最后保存的模型。
@@ -114,10 +118,10 @@ python -m unittest discover -s twist/tests -p "test_generate_all.py" -v
 在仓库根目录运行，无需安装额外界面库：
 
 ```bash
-python twist/play.py
+python twist/play.py --checkpoint runs/twist-svf-pixels/best.pt
 ```
 
-默认加载 `runs/twist-svf-audited/best.pt`，自动打开 `http://127.0.0.1:8765`。左侧画 A、右侧画 B，点击“生成过渡”，中间循环播放 A→B→A。画板实际为 64×64，显示放大；笔刷粗细和柔边可调，保留灰度抗锯齿。支持橡皮、撤销、清空、左右交换、示例、暂停/逐帧查看和下载 GIF。每次生成只预测一次速度场；输入按训练的逐图 min/max 归一化，不额外裁剪、居中或改变画法。
+省略 `--checkpoint` 时默认加载 `runs/twist-svf-audited/best.pt`，自动打开 `http://127.0.0.1:8765`。左侧画 A、右侧画 B，点击“生成过渡”，中间循环播放 A→B→A。画板实际为 64×64，显示放大；笔刷粗细和柔边可调，保留灰度抗锯齿。支持橡皮、撤销、清空、左右交换、示例、暂停/逐帧查看和下载 GIF。每次生成只预测一次速度场；输入按训练的逐图 min/max 归一化，不额外裁剪、居中或改变画法。
 
 使用其他已训练模型：
 

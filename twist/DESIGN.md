@@ -1,5 +1,9 @@
 # twist：定常速度场配准
 
+[twist 运行指南](README.md) · [同字配对训练](train-all-pair/README.md)
+
+本文对应 version 3 检查点使用的逐像素定常速度场。输入是同一字的两张手写图。这里积分的是二维空间坐标，和 [f9](../VAE/flow/README.md) 在字图 latent 上的生成过程不同。
+
 ## 端到端数据流与张量形状
 
 以下以默认灰度图、`image_size=64`、`patch_size=8`、`token_dim=256` 为准，b 为 batch 大小，N=64 为每张图的 token 数。这里的逐像素分辨率指模型输入的 64×64；GNT 原始图在数据预处理时已裁剪、等比例缩放、居中到固定画布。
@@ -126,7 +130,7 @@ L=w_{\mathrm{sim}}L_{\mathrm{sim}}
 +w_{\mathrm{smooth}}L_{\mathrm{smooth}}.
 $$
 
-`similarity_weight=1`、`distance_weight=1`、`smoothness_weight=0.001`。正反方向直接相加，不取平均。
+`similarity_weight=1`、`distance_weight=1`、`smoothness_weight=0.05`。正反方向直接相加，不取平均。
 
 ### 双向图像相似度：微观对齐
 
